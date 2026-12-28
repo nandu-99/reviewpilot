@@ -10,6 +10,8 @@ import {
   parseIssueReference,
   parsePullRequestUrl
 } from "./github.js";
+import { checkpoint, incrementalInput, readCheckpoint, type ReviewInput } from "./incremental.js";
+import { REVIEWPILOT_COMMENT_MARKER } from "./report.js";
 import { ReviewMemory } from "./memory.js";
 import {
   generateReviewWithFallback,
@@ -39,6 +41,7 @@ export interface ReviewOptions {
   memoryFile: string;
   runChecks: boolean;
   force: boolean;
+  postComment?: boolean;
   focus?: string[];
   issueReference?: string;
   includeLinkedIssues?: boolean;
@@ -138,7 +141,8 @@ export function verifyFindings(
   minimumConfidence: number,
   maximumFindings: number,
   model: string,
-  hasIssueContext = false
+  hasIssueContext = false,
+  carried: Finding[] = []
 ): ReviewResult {
   const byPath = new Map(diffFiles.map((file) => [file.path, file]));
   const seen = new Set<string>();
@@ -154,6 +158,7 @@ export function verifyFindings(
       const diffFile = byPath.get(finding.file.replace(/^\.\//, ""));
       return diffFile?.addedLines.has(finding.line) ?? false;
     })
+    .concat(carried.filter((f) => f.confidence >= minimumConfidence))
     .filter((finding) => {
       const key = `${finding.file}:${finding.line}:${finding.title.toLowerCase()}`;
       if (seen.has(key)) return false;
@@ -209,12 +214,14 @@ export async function executeReview(options: ReviewOptions): Promise<ReviewExecu
   const reviewSettingsHash = createHash("sha256")
     .update(
       JSON.stringify({
+        version: 2,
+        base: pr.baseSha,
+        title: pr.title,
+        description: pr.body,
+        config: options.config,
         providers: providerCacheIdentity(options.providers),
         focus,
-        minimumConfidence: options.config.review.minimumConfidence,
-        maximumFindings: options.config.review.maximumFindings,
         runChecks: options.runChecks,
-        validationCommands: options.runChecks ? options.config.validation.commands : [],
         issues: issues.map((issue) => ({
           reference: `${issue.owner}/${issue.repo}#${issue.number}`,
           updatedAt: issue.updatedAt,
@@ -224,20 +231,47 @@ export async function executeReview(options: ReviewOptions): Promise<ReviewExecu
     )
     .digest("hex")
     .slice(0, 12);
-  const cacheKey = `${pr.owner}/${pr.repo}#${pr.number}@${pr.headSha}:${reviewSettingsHash}`;
+  const cachePrefix = `${pr.owner}/${pr.repo}#${pr.number}@`;
+  const cacheKey = `${cachePrefix}${pr.headSha}:${reviewSettingsHash}`;
+  let input: ReviewInput | undefined;
   if (!options.force) {
     const cached = await memory.get(cacheKey);
     if (cached) {
       progress("Using the cached review for this exact commit.");
       return { report: cached, cached: true };
     }
-  }
 
-  progress("Fetching changed files and the complete diff...");
-  const [apiFiles, rawDiff] = await Promise.all([
-    github.getPullRequestFiles(ref),
-    github.getPullRequestDiff(ref)
-  ]);
+    try {
+      // A new Actions runner has no local history. Only use the publishing
+      // identity's marked comment, never a checkpoint from an arbitrary user.
+      const previous = options.postComment
+        ? readCheckpoint(
+            (await github.findOwnComment(ref, REVIEWPILOT_COMMENT_MARKER))?.body ?? "",
+            REVIEWPILOT_COMMENT_MARKER
+          )
+        : await memory.latest(cachePrefix).then((report) => report && checkpoint(report));
+      // A capped list may have hidden findings that need to be rediscovered.
+      if (previous && previous.findings.length < options.config.review.maximumFindings) {
+        input = await incrementalInput(github, pr, previous, cachePrefix, reviewSettingsHash);
+      }
+    } catch {
+      progress("Could not verify previous review or commit comparison. Using a full review.");
+    }
+  }
+  const diffBudget = Math.floor(options.config.review.maximumPromptCharacters * 0.55);
+  if (!input || input.rawDiff.length > diffBudget) {
+    progress("Fetching changed files and the complete diff...");
+    const [apiFiles, rawDiff] = await Promise.all([
+      github.getPullRequestFiles(ref),
+      github.getPullRequestDiff(ref)
+    ]);
+    input = { apiFiles, rawDiff, carried: [] };
+  } else {
+    progress(
+      `Incremental review since ${input.fromSha?.slice(0, 12)}: ${input.apiFiles.length} changed file(s), ${input.carried.length} carried finding(s).`
+    );
+  }
+  const { apiFiles, rawDiff, carried, fromSha } = input;
   const redactedDiff = redactSecrets(rawDiff);
   const diffFiles = parseUnifiedDiff(redactedDiff.value);
   if (diffFiles.length === 0)
@@ -270,15 +304,22 @@ export async function executeReview(options: ReviewOptions): Promise<ReviewExecu
     }
 
     const promptLimit = options.config.review.maximumPromptCharacters;
-    const diffBudget = Math.floor(promptLimit * 0.55);
+    const renderedDiff = renderDiffForPrompt(diffFiles, diffBudget);
     const issueBudget = issues.length > 0 ? Math.min(20_000, Math.floor(promptLimit * 0.2)) : 1_000;
     const contextBudget = Math.max(0, promptLimit - diffBudget - issueBudget - 10_000);
-    const requirementInstruction =
-      issues.length > 0
+    const requirementInstruction = fromSha
+      ? "This is an incremental review. Assess only the supplied changes against the linked requirements. Earlier changes may be absent. Do not infer missing functionality from the partial diff. Summarize this update only."
+      : issues.length > 0
         ? "Compare the implementation with the linked issue requirements and acceptance criteria. Report concrete missing, contradictory, or incorrectly implemented requirements when supported by the changed code. Do not invent requirements that are absent from the issue."
         : "No issue requirements are available, so review correctness and quality without assuming unstated product behavior.";
-    const prompt = `Review pull request ${pr.owner}/${pr.repo}#${pr.number}.\n\nPR title: ${pr.title}\nPR description: ${pr.body || "(none)"}\nAuthor: ${pr.author}\nBase: ${pr.baseRef} (${pr.baseSha})\nHead: ${pr.headRef} (${pr.headSha})\nReview focus: ${focus.join(", ")}\nSecrets redacted before analysis: ${metadataRedactionCount + redactedDiff.count + context.redactionCount}\n\n--- LINKED ISSUE REQUIREMENTS ---\n${serializeIssues(issues, issueBudget)}\n\n--- PULL REQUEST DIFF ---\n${renderDiffForPrompt(diffFiles, diffBudget)}\n\n--- REPOSITORY CONTEXT ---\n${serializeContext(context, contextBudget)}\n\n--- VALIDATION RESULTS ---\n${validationForPrompt(validation)}\n\n${requirementInstruction}\n${findingRulesForPrompt(issues.length > 0)}`;
+    const comparison = fromSha
+      ? "Incremental diff from " + fromSha + " to " + pr.headSha + "\n"
+      : "";
+    const prompt = `Review pull request ${pr.owner}/${pr.repo}#${pr.number}.\n\nPR title: ${pr.title}\nPR description: ${pr.body || "(none)"}\nAuthor: ${pr.author}\nBase: ${pr.baseRef} (${pr.baseSha})\nHead: ${pr.headRef} (${pr.headSha})\n${comparison}Review focus: ${focus.join(", ")}\nSecrets redacted before analysis: ${metadataRedactionCount + redactedDiff.count + context.redactionCount}\n\n--- LINKED ISSUE REQUIREMENTS ---\n${serializeIssues(issues, issueBudget)}\n\n--- PULL REQUEST DIFF ---\n${renderedDiff}\n\n--- REPOSITORY CONTEXT ---\n${serializeContext(context, contextBudget)}\n\n--- VALIDATION RESULTS ---\n${validationForPrompt(validation)}\n\n${requirementInstruction}\n${findingRulesForPrompt(!fromSha && issues.length > 0)}`;
 
+    progress(
+      `Review input: ${renderedDiff.length} diff characters, ${prompt.length} prompt characters.`
+    );
     const generated = await generateReviewWithFallback(options.providers, prompt, progress);
     const review = verifyFindings(
       generated.result,
@@ -286,7 +327,8 @@ export async function executeReview(options: ReviewOptions): Promise<ReviewExecu
       options.config.review.minimumConfidence,
       options.config.review.maximumFindings,
       generated.actualModel,
-      issues.length > 0
+      !fromSha && issues.length > 0,
+      carried
     );
 
     const inspectedFiles = [
@@ -295,6 +337,14 @@ export async function executeReview(options: ReviewOptions): Promise<ReviewExecu
       ...context.relatedFiles.map((item) => item.path)
     ];
     const report: ReviewReport = {
+      scope: {
+        mode: fromSha ? "incremental" : "full",
+        ...(fromSha ? { fromSha } : {}),
+        carried: review.findings.filter((f) => carried.includes(f)).length,
+        diffCharacters: renderedDiff.length,
+        promptCharacters: prompt.length,
+        truncated: renderedDiff.length < redactedDiff.value.length
+      },
       pr,
       issues,
       review,

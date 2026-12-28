@@ -23,7 +23,8 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
       finish();
-      const match = /^diff --git (.+) (.+)$/.exec(line);
+      const match =
+        /^diff --git (a\/.+) (b\/.+)$/.exec(line) ?? /^diff --git (.+) (.+)$/.exec(line);
       const previousPath = match ? normalizeDiffPath(match[1]!) : "unknown";
       const path = match ? normalizeDiffPath(match[2]!) : previousPath;
       current = {
@@ -57,10 +58,10 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
     }
 
     if (!inHunk || line.startsWith("\\ No newline")) continue;
-    if (line.startsWith("+") && !line.startsWith("+++")) {
+    if (line.startsWith("+")) {
       current.addedLines.add(newLine);
       newLine += 1;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
+    } else if (line.startsWith("-")) {
       // Deleted lines do not advance the new-file line counter.
     } else {
       newLine += 1;

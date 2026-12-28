@@ -66,7 +66,7 @@ program
   )
   .option("--run-checks", "run explicitly configured validation commands", false)
   .option("--post-comment", "create or update the ReviewPilot summary comment on GitHub", false)
-  .option("--force", "ignore an existing cached review for the same commit", false)
+  .option("--force", "run a full review, bypassing cache and incremental state", false)
   .option("-q, --quiet", "show only the final result", false)
   .action(async (pullRequestUrl: string, cliOptions: CliOptions) => {
     try {
@@ -138,6 +138,7 @@ program
         memoryFile: path.resolve(cwd, ".reviewpilot", "memory.json"),
         runChecks: cliOptions.runChecks,
         force: cliOptions.force,
+        postComment: cliOptions.postComment,
         includeLinkedIssues: cliOptions.linkedIssues,
         ...(cliOptions.focus
           ? {
@@ -155,6 +156,16 @@ program
       if (cliOptions.postComment) {
         onProgress?.("Creating or updating the ReviewPilot pull request comment...");
         const github = new GitHubClient(githubToken);
+        const current = await github.getPullRequest(execution.report.pr);
+        if (
+          current.headSha !== execution.report.pr.headSha ||
+          current.baseSha !== execution.report.pr.baseSha
+        ) {
+          throw new ReviewPilotError(
+            "STALE_REVIEW",
+            "PR changed during review. Skipping stale comment."
+          );
+        }
         const comment = await github.upsertPullRequestComment(
           execution.report.pr,
           renderPullRequestComment(execution.report),

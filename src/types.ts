@@ -92,7 +92,17 @@ export interface ReviewResult {
   model: string;
 }
 
+export interface ReviewScope {
+  mode: "full" | "incremental";
+  fromSha?: string;
+  carried: number;
+  diffCharacters: number;
+  promptCharacters: number;
+  truncated: boolean;
+}
+
 export interface ReviewReport {
+  scope?: ReviewScope;
   pr: PullRequestMetadata;
   issues: IssueContext[];
   review: ReviewResult;

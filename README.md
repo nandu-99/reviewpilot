@@ -28,7 +28,7 @@ Neither agent pushes code, approves reviews, or merges pull requests.
 
 When a pull request is opened or updated, ReviewPilot:
 
-1. Fetches the PR, diff, changed files, and optional linked issues.
+1. Fetches the PR and optional linked issues, then selects a full or incremental diff.
 2. Checks out the exact PR commit in a temporary folder.
 3. Reads related code, tests, manifests, and repository instructions.
 4. Sends limited, redacted context to Gemini or OpenRouter.
@@ -36,6 +36,14 @@ When a pull request is opened or updated, ReviewPilot:
 6. Creates or updates one marked comment on the PR.
 
 Issue linking is optional. ReviewPilot understands references such as `Closes #42`, `Fixes owner/repository#9`, and `Resolves <issue-url>`.
+
+### Incremental reviews
+
+The first run reviews the full PR. On later pushes, ReviewPilot compares the latest head with the last successful review. It sends changed patches and relevant repository context to the model. Findings from untouched files stay visible. If a previously flagged file changes, the model reviews its current PR patch again so it can update or clear the finding.
+
+The PR comment shows the review scope and how many findings were carried forward. A hidden, readable HTML comment stores the commit, settings fingerprint and compact findings for the next runner. Local reviews without `--post-comment` use `.reviewpilot/memory.json` instead.
+
+Use `--force` locally or set `full-review: "true"` under the action's `with` inputs for a full pass. This is useful before merging, particularly when a change in one file fixes a finding in another. Incremental runs check the supplied changes against linked issues. Only full reviews assess entirely missing requirements.
 
 ### Automatic issue scheduling
 

@@ -271,24 +271,16 @@ export class GitHubClient {
     return response.text();
   }
 
-  async upsertPullRequestComment(
-    ref: PullRequestRef,
-    body: string,
-    marker: string
-  ): Promise<PullRequestCommentResult> {
-    if (!this.token) {
-      throw new ReviewPilotError(
-        "MISSING_GITHUB_TOKEN",
-        "GITHUB_TOKEN is required to post a pull request comment."
-      );
-    }
-    if (!body.includes(marker)) {
-      throw new ReviewPilotError(
-        "MISSING_COMMENT_MARKER",
-        "The ReviewPilot comment body must contain its duplicate-prevention marker."
-      );
-    }
+  async compareCommits(ref: PullRequestRef, from: string, to: string) {
+    const result = await this.request<{ status: string; files?: GitHubFileResponse[] }>(
+      `${GITHUB_API}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/compare/${encodeURIComponent(from)}...${encodeURIComponent(to)}`
+    );
+    // GitHub limits comparisons to 300 files. At the boundary we cannot prove completeness.
+    if (result.status !== "ahead" || !result.files?.length || result.files.length >= 300) return;
+    return result.files;
+  }
 
+  async findOwnComment(ref: PullRequestRef, marker: string) {
     // GITHUB_TOKEN is a GitHub App installation token. It can post comments as
     // github-actions[bot], but it cannot access the user-only `/user` endpoint.
     const commentAuthor =
@@ -308,6 +300,28 @@ export class GitHubClient {
       if (comments.length < 100) break;
     }
 
+    return existing;
+  }
+
+  async upsertPullRequestComment(
+    ref: PullRequestRef,
+    body: string,
+    marker: string
+  ): Promise<PullRequestCommentResult> {
+    if (!this.token) {
+      throw new ReviewPilotError(
+        "MISSING_GITHUB_TOKEN",
+        "GITHUB_TOKEN is required to post a pull request comment."
+      );
+    }
+    if (!body.includes(marker)) {
+      throw new ReviewPilotError(
+        "MISSING_COMMENT_MARKER",
+        "The ReviewPilot comment body must contain its duplicate-prevention marker."
+      );
+    }
+
+    const existing = await this.findOwnComment(ref, marker);
     const endpoint = existing
       ? `${GITHUB_API}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/issues/comments/${existing.id}`
       : `${GITHUB_API}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/issues/${ref.number}/comments`;
