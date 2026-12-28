@@ -17,7 +17,11 @@ The two agents share the GitHub API and model-provider layer, but they have diff
 
 ### Repository context
 
-`src/github.ts` retrieves pull-request metadata, changed files, the complete diff, optional linked issues, and any existing ReviewPilot comment.
+`src/github.ts` retrieves PR metadata, linked issues and the publishing account's marked comment. On a fresh runner, the comment supplies a versioned checkpoint. The CLI checks the PR head and base again before publishing. A failed model request leaves the last published checkpoint intact.
+
+`src/incremental.ts` accepts a comparison only when the new head descends from the checkpoint and the repository, PR, base SHA, settings and requirements still match. It falls back to the full PR for incomplete comparisons, renamed or deleted files, deletion-only patches, capped or truncated reviews, and unresolved findings without file locations. Invalid or missing checkpoints and comparison errors also trigger full reviews.
+
+The JSON report's `scope` records the mode, previous SHA for incremental runs, number of retained findings, diff truncation and character counts for the rendered diff and prompt. These counts measure text sent to the provider before any provider-specific framing. Token usage and latency require separate measurements.
 
 `src/git.ts` creates a temporary checkout at the exact PR head commit. Authentication is passed through the process environment and is never added to the clone URL.
 

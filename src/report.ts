@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { checkpoint, encodeCheckpoint } from "./incremental.js";
 import type { Finding, ReviewReport, ValidationResult } from "./types.js";
 
 export const REVIEWPILOT_COMMENT_MARKER = "<!-- reviewpilot:pr-review -->";
@@ -69,6 +70,15 @@ function renderValidation(result: ValidationResult): string {
   );
 }
 
+function scopeText(report: ReviewReport): string {
+  const scope = report.scope;
+  if (!scope) return "";
+  const mode = scope.fromSha
+    ? `Incremental since \`${scope.fromSha.slice(0, 12)}\` · ${scope.carried} prior finding(s) carried forward`
+    : "Full review";
+  return mode + (scope.truncated ? " (diff truncated)" : "");
+}
+
 export function renderMarkdownReport(report: ReviewReport): string {
   const reportIssues = report.issues ?? [];
   const findings =
@@ -93,6 +103,7 @@ export function renderMarkdownReport(report: ReviewReport): string {
     `# ReviewPilot report: ${report.pr.owner}/${report.pr.repo}#${report.pr.number}\n\n` +
     `- PR: [${report.pr.title}](${report.pr.url})\n` +
     `- Commit: \`${report.pr.headSha}\`\n` +
+    (report.scope ? `- Scope: ${scopeText(report)}\n` : "") +
     `- Model: \`${report.review.model}\`\n` +
     `- Risk: **${report.review.riskLevel.toUpperCase()}**\n` +
     `- Generated: ${report.generatedAt}\n\n` +
@@ -122,6 +133,7 @@ export function renderPullRequestComment(report: ReviewReport): string {
   const content =
     `## 🤖 ReviewPilot\n\n` +
     `**Risk:** ${report.review.riskLevel.toUpperCase()} · **Commit:** \`${report.pr.headSha.slice(0, 12)}\` · **Requirements:** ${issues}\n\n` +
+    (report.scope ? `**Scope:** ${scopeText(report)}\n\n` : "") +
     `**Summary:** ${oneLine(report.review.summary, 300)}\n\n` +
     `${findings}\n` +
     `_This comment updates automatically when ReviewPilot runs again._`;
@@ -130,6 +142,19 @@ export function renderPullRequestComment(report: ReviewReport): string {
     content.length > maximumContentLength
       ? `${content.slice(0, maximumContentLength)}\n\n_Comment truncated; see the local report for complete output._`
       : content;
+  const state = checkpoint(report);
+  if (state && truncated === content) {
+    // The marker is public. Keep excerpts within the same limits as the visible comment.
+    state.findings = state.findings.map((f) => ({
+      ...f,
+      title: oneLine(f.title, 120),
+      evidence: oneLine(f.evidence, 300),
+      impact: oneLine(f.impact, 240),
+      suggestion: oneLine(f.suggestion, 240)
+    }));
+    const body = `${content}\n\n${encodeCheckpoint(state)}\n${REVIEWPILOT_COMMENT_MARKER}`;
+    if (body.length <= 65000) return body;
+  }
   return `${truncated}\n\n${REVIEWPILOT_COMMENT_MARKER}`;
 }
 

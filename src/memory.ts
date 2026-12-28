@@ -28,6 +28,12 @@ export class ReviewMemory {
     return report ? { ...report, issues: report.issues ?? [] } : undefined;
   }
 
+  async latest(prefix: string): Promise<ReviewReport | undefined> {
+    return Object.values((await this.load()).reviews)
+      .filter((report) => report?.cacheKey?.startsWith(prefix))
+      .sort((a, b) => b.generatedAt.localeCompare(a.generatedAt))[0];
+  }
+
   async put(report: ReviewReport): Promise<void> {
     const memory = await this.load();
     memory.reviews[report.cacheKey] = report;

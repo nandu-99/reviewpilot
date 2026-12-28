@@ -9,6 +9,10 @@ inputs:
   github-token:
     description: GitHub token used to read the repository and update the ReviewPilot comment.
     required: true
+  full-review:
+    description: Set to true to ignore the previous review and review the entire PR.
+    required: false
+    default: "false"
   provider:
     description: Primary AI provider, either gemini or openrouter.
     required: false
@@ -51,6 +55,7 @@ runs:
       shell: bash
       env:
         REVIEWPILOT_PR_URL: ${{ inputs.pr-url }}
+        REVIEWPILOT_FULL: ${{ inputs.full-review }}
         REVIEWPILOT_MODEL: ${{ inputs.model }}
         AI_PROVIDER: ${{ inputs.provider }}
         GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
@@ -59,6 +64,9 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         args=(review "$REVIEWPILOT_PR_URL" --post-comment --output "$RUNNER_TEMP/reviewpilot-reports")
+        if [[ "$REVIEWPILOT_FULL" == "true" ]]; then
+          args+=(--force)
+        fi
         if [[ -n "$REVIEWPILOT_MODEL" ]]; then
           args+=(--model "$REVIEWPILOT_MODEL")
         fi
